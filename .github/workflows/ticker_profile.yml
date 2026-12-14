@@ -1,0 +1,29 @@
+name: On-Demand Ticker Personality Profile
+
+on:
+  workflow_dispatch:
+    inputs:
+      ticker:
+        description: "Target Ticker Symbol (leave blank to read Ticker_Input!B2)"
+        required: false
+        default: ""
+
+jobs:
+  build-profile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas numpy yfinance requests pytz
+      - name: Run Technical Pattern Profile
+        env:
+          PERSONALITY_SHEET_ID: ${{ secrets.PERSONALITY_SHEET_ID }}
+          PERSONALITY_WEBHOOK_URL: ${{ secrets.PERSONALITY_WEBHOOK_URL }}
+        run: |
+          if [ -n "${{ github.event.inputs.ticker }}" ]; then
+            python generate_ticker_profile.py --ticker "${{ github.event.inputs.ticker }}"
+          else
+            python generate_ticker_profile.py
+          fi
