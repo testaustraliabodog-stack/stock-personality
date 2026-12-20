@@ -12,7 +12,7 @@ import requests
 import yfinance as yf
 
 # ==============================================================================
-# 1. CONFIGURATION (Pre-configured Sheet ID; paste your Apps Script Web App URL)
+# 1. CONFIGURATION (Pre-configured Sheet ID; set your Apps Script Web App URL)
 # ==============================================================================
 PERSONALITY_SHEET_ID = os.environ.get(
     "PERSONALITY_SHEET_ID", "1exvpMb_y2uV40lELw8EwsKX2SUPhKtqynXnt-kIoQ78"
@@ -36,8 +36,8 @@ SECTOR_ETFS = {
     "Homebuilders": "ITB",
 }
 
-# Fixed Stop (%) reference presets matching Profile_Output!D46:D50
-DEFAULT_FIXED_STOP_PCTS = [0.015, 0.0125, 0.01, 0.0075, 0.005]
+# Fixed Stop (%) reference presets matching Profile_Output!D46:D53 (8 descending rows)
+DEFAULT_FIXED_STOP_PCTS = [0.025, 0.02, 0.0175, 0.015, 0.0125, 0.01, 0.0075, 0.005]
 
 
 # ==============================================================================
@@ -55,7 +55,7 @@ def _clean_num(val, default: float) -> float:
 
 
 def _parse_pct(val, default: float) -> float:
-    """Parses percentage strings like '0.30%' -> 0.003 or decimals like '0.003' -> 0.003."""
+    """Parses percentage strings like '0.20%' -> 0.002 or decimals like '0.002' -> 0.002."""
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return default
     s = str(val).strip()
@@ -68,7 +68,7 @@ def _parse_pct(val, default: float) -> float:
 
 
 def _parse_ticker_input_csv(csv_text: str, defaults: dict) -> dict:
-    """Parses Ticker_Input A1:B16 key-value rows into control panel parameters."""
+    """Parses Ticker_Input A1:B18 key-value rows into 4-tier control panel parameters."""
     df = pd.read_csv(io.StringIO(csv_text), header=None)
     kv = {}
     for _, row in df.iterrows():
@@ -77,10 +77,10 @@ def _parse_ticker_input_csv(csv_text: str, defaults: dict) -> dict:
         if k and k != "nan":
             kv[k] = v
 
-    def lookup(*prefixes: str):
+    def lookup(*prefixes: str, exclude: tuple = ()):
         for prefix in prefixes:
             for k, v in kv.items():
-                if k.startswith(prefix):
+                if k.startswith(prefix) and not any(ex in k for ex in exclude):
                     return v
         return None
 
@@ -92,18 +92,34 @@ def _parse_ticker_input_csv(csv_text: str, defaults: dict) -> dict:
 
     out["nlv"] = _clean_num(lookup("account nlv"), out["nlv"])
 
-    # Option C 3-Tier Pilot & Paired Add-On Risk Inputs (with legacy single-row fallback)
+    # Option C 4-Tier Pilot Risk Inputs (D / C / B / A; excludes paired add-on rows)
     legacy_pilot = lookup("pilot risk (%")
-    out["tier_c_pct"] = _parse_pct(lookup("tier c — probe", "tier c - probe", "tier c"), out["tier_c_pct"])
-    out["tier_b_pct"] = _parse_pct(lookup("tier b — standard", "tier b - standard", "tier b"), out["tier_b_pct"])
+    pilot_excl = ("paired", "add-on", "addon")
+    out["tier_d_pct"] = _parse_pct(
+        lookup("tier d — micro", "tier d - micro", "tier d", exclude=pilot_excl), out["tier_d_pct"]
+    )
+    out["tier_c_pct"] = _parse_pct(
+        lookup("tier c — probe", "tier c - probe", "tier c", exclude=pilot_excl), out["tier_c_pct"]
+    )
+    out["tier_b_pct"] = _parse_pct(
+        lookup("tier b — standard", "tier b - standard", "tier b", exclude=pilot_excl), out["tier_b_pct"]
+    )
     out["tier_a_pct"] = _parse_pct(
-        lookup("tier a — full", "tier a - full", "tier a"),
+        lookup("tier a — full", "tier a - full", "tier a", exclude=pilot_excl),
         _parse_pct(legacy_pilot, out["tier_a_pct"]) if legacy_pilot is not None else out["tier_a_pct"],
     )
 
+    # Option C 4-Tier Paired Add-On Risk Inputs (D / C / B / A)
     legacy_addon = lookup("add-on risk")
-    out["addon_c_pct"] = _parse_pct(lookup("tier c — paired", "tier c - paired"), out["addon_c_pct"])
-    out["addon_b_pct"] = _parse_pct(lookup("tier b — paired", "tier b - paired"), out["addon_b_pct"])
+    out["addon_d_pct"] = _parse_pct(
+        lookup("tier d — paired", "tier d - paired"), out["addon_d_pct"]
+    )
+    out["addon_c_pct"] = _parse_pct(
+        lookup("tier c — paired", "tier c - paired"), out["addon_c_pct"]
+    )
+    out["addon_b_pct"] = _parse_pct(
+        lookup("tier b — paired", "tier b - paired"), out["addon_b_pct"]
+    )
     out["addon_a_pct"] = _parse_pct(
         lookup("tier a — paired", "tier a - paired"),
         _parse_pct(legacy_addon, out["addon_a_pct"]) if legacy_addon is not None else out["addon_a_pct"],
@@ -129,9 +145,11 @@ def fetch_sheet_inputs(sheet_id: str) -> dict:
     defaults = {
         "ticker": "NVDA",
         "nlv": 10000.0,
+        "tier_d_pct": 0.002,
         "tier_c_pct": 0.003,
         "tier_b_pct": 0.004,
         "tier_a_pct": 0.006,
+        "addon_d_pct": 0.003,
         "addon_c_pct": 0.004,
         "addon_b_pct": 0.006,
         "addon_a_pct": 0.008,
@@ -162,7 +180,8 @@ def fetch_sheet_inputs(sheet_id: str) -> dict:
                 print(
                     f"Loaded Ticker_Input from Sheet -> Ticker: {parsed['ticker']} | "
                     f"NLV: ${parsed['nlv']:,.0f} | "
-                    f"Tiers: {parsed['tier_c_pct']*100:.2f}% / {parsed['tier_b_pct']*100:.2f}% / {parsed['tier_a_pct']*100:.2f}% | "
+                    f"Tiers D/C/B/A: {parsed['tier_d_pct']*100:.2f}% / {parsed['tier_c_pct']*100:.2f}% / "
+                    f"{parsed['tier_b_pct']*100:.2f}% / {parsed['tier_a_pct']*100:.2f}% | "
                     f"Mode: {parsed['active_tier_mode']} | Heat Cap: {parsed['heat_cap_pct']*100:.2f}%"
                 )
                 return parsed
@@ -468,8 +487,9 @@ def classify_angle_regime(a6: float, a10: float, a20: float, a50: float) -> str:
 
 
 def determine_auto_tier(edges: dict, angle_state: str, params: dict) -> dict:
-    """Mirrors Profile_Output!F51 Auto-Tier recommendation rules verbatim."""
+    """Mirrors Profile_Output!F54 4-tier Auto-Tier recommendation rules verbatim."""
     mode = str(params.get("active_tier_mode", "Auto")).strip()
+    td = params["tier_d_pct"]
     tc = params["tier_c_pct"]
     tb = params["tier_b_pct"]
     ta = params["tier_a_pct"]
@@ -477,6 +497,7 @@ def determine_auto_tier(edges: dict, angle_state: str, params: dict) -> dict:
     if mode and mode.lower() != "auto":
         req_pct = _parse_pct(mode, tb)
         options = [
+            ("Tier D", td, params["addon_d_pct"]),
             ("Tier C", tc, params["addon_c_pct"]),
             ("Tier B", tb, params["addon_b_pct"]),
             ("Tier A", ta, params["addon_a_pct"]),
@@ -513,12 +534,20 @@ def determine_auto_tier(edges: dict, angle_state: str, params: dict) -> dict:
             "label": f"{tb*100:.2f}% (Tier B — Standard)",
             "short_pct": f"{tb*100:.2f}%",
         }
+    if x >= 4:
+        return {
+            "code": "Tier C",
+            "pct": tc,
+            "addon_pct": params["addon_c_pct"],
+            "label": f"{tc*100:.2f}% (Tier C — Probe)",
+            "short_pct": f"{tc*100:.2f}%",
+        }
     return {
-        "code": "Tier C",
-        "pct": tc,
-        "addon_pct": params["addon_c_pct"],
-        "label": f"{tc*100:.2f}% (Tier C — Probe)",
-        "short_pct": f"{tc*100:.2f}%",
+        "code": "Tier D",
+        "pct": td,
+        "addon_pct": params["addon_d_pct"],
+        "label": f"{td*100:.2f}% (Tier D — Micro)",
+        "short_pct": f"{td*100:.2f}%",
     }
 
 
@@ -1109,7 +1138,7 @@ def analyze_5m_triggers(
 
 
 # ==============================================================================
-# 6. OPTION C: 3-TIER RISK MATRIX, 5 FIXED STOP-% REFS & SECTION 3C MANAGEMENT
+# 6. OPTION C: 4-TIER RISK MATRIX (D/C/B/A), 8 FIXED STOP-% REFS & SECTION 3C
 # ==============================================================================
 def _calc_tier_cell(entry: float, stop: float, risk_dollars: float, nlv: float) -> dict:
     """Computes whole shares, notional $, % NLV, actual risk $, and rounding shortfall."""
@@ -1140,7 +1169,7 @@ def _calc_tier_cell(entry: float, stop: float, risk_dollars: float, nlv: float) 
 
 
 def _calc_guardrail_note(active_calc: dict, active_pct: float, heat_cap_pct: float) -> str:
-    """Mirrors Profile_Output!I43:I50 Rounding & Concurrent Margin Check."""
+    """Mirrors Profile_Output!J43:J53 Rounding & Concurrent Margin Check."""
     if active_pct <= 0 or active_calc["shs"] <= 0:
         return "Invalid"
     max_pilots = int(math.floor(round(heat_cap_pct / active_pct, 8)))
@@ -1166,10 +1195,10 @@ def build_stop_and_sizing_ladder(
     """
     Outputs:
       - ladder_inputs (3 rows x 3 cols: [tier_name, entry_float, stop_float]) for Profile_Output!A43:C45
-        (Preserves live Sheet formulas in D43:I45, Rows 46:50, Row 51, and Rows 55:57!)
-      - Full console preview matching Rows 43:50 (3 modeled + 5 fixed Stop-% refs)
-      - mgmt_rows (6 rows x 3 cols) for Section 3C (Profile_Output!A61:C66)
-      - Numeric 3-tier share counts (shs_c, shs_b, shs_a) for Profile_History!L2:N2
+        (Preserves live Sheet formulas in D43:J45, Rows 46:53, Row 54, and Rows 58:61!)
+      - Full console preview matching Rows 43:53 (3 modeled + 8 fixed Stop-% refs x 4 tiers D/C/B/A)
+      - mgmt_rows (6 rows x 3 cols) for Section 3C (Profile_Output!A65:C70)
+      - Numeric 4-tier share counts (shs_d, shs_c, shs_b, shs_a) for Profile_History!L2:O2
     """
     last_d = df_daily.iloc[-1]
     trigger_entry = round(float(last_d["High"]) + 0.05, 2)
@@ -1177,8 +1206,18 @@ def build_stop_and_sizing_ladder(
     max_stop_pct = params["max_stop_pct"]
     heat_cap_pct = params["heat_cap_pct"]
 
-    tc, tb, ta = params["tier_c_pct"], params["tier_b_pct"], params["tier_a_pct"]
-    rc, rb, ra = round(nlv * tc, 2), round(nlv * tb, 2), round(nlv * ta, 2)
+    td, tc, tb, ta = (
+        params["tier_d_pct"],
+        params["tier_c_pct"],
+        params["tier_b_pct"],
+        params["tier_a_pct"],
+    )
+    rd, rc, rb, ra = (
+        round(nlv * td, 2),
+        round(nlv * tc, 2),
+        round(nlv * tb, 2),
+        round(nlv * ta, 2),
+    )
     active_risk = round(nlv * auto_tier["pct"], 2)
 
     lod_ref = round(float(last_d["Low"]), 2)
@@ -1200,7 +1239,7 @@ def build_stop_and_sizing_ladder(
     ladder_inputs = []
     console_ladder_rows = []
 
-    recommended_tier = "Tier 3 (Capped at 2.0%)"
+    recommended_tier = f"Tier 3 (Capped at {max_stop_pct*100:.1f}%)"
     rec_stop_px = round(trigger_entry * (1.0 - max_stop_pct), 2)
     rec_stop_pct = max_stop_pct * 100.0
     found_valid = False
@@ -1213,6 +1252,7 @@ def build_stop_and_sizing_ladder(
         # Exact payload written to Profile_Output!A43:C45 (keeps Sheet formulas live)
         ladder_inputs.append([tier_name, float(trigger_entry), float(stop_px)])
 
+        cd = _calc_tier_cell(trigger_entry, stop_px, rd, nlv)
         cc = _calc_tier_cell(trigger_entry, stop_px, rc, nlv)
         cb = _calc_tier_cell(trigger_entry, stop_px, rb, nlv)
         ca = _calc_tier_cell(trigger_entry, stop_px, ra, nlv)
@@ -1237,6 +1277,7 @@ def build_stop_and_sizing_ladder(
                 f"${stop_px:.2f}",
                 f"{dist_pct:.2f}%",
                 valid_flag,
+                cd["label"],
                 cc["label"],
                 cb["label"],
                 ca["label"],
@@ -1244,14 +1285,16 @@ def build_stop_and_sizing_ladder(
             ]
         )
 
-    # Exact 3-tier share counts at the active recommended stop
+    # Exact 4-tier share counts at the active recommended stop (or max_stop_pct cap fallback)
+    shs_d = _calc_tier_cell(trigger_entry, rec_stop_px, rd, nlv)["shs"]
     shs_c = _calc_tier_cell(trigger_entry, rec_stop_px, rc, nlv)["shs"]
     shs_b = _calc_tier_cell(trigger_entry, rec_stop_px, rb, nlv)["shs"]
     shs_a = _calc_tier_cell(trigger_entry, rec_stop_px, ra, nlv)["shs"]
 
-    # Console preview for the 5 fixed Stop (%) reference rows (matches Profile_Output!A46:I50)
+    # Console preview for all 8 fixed Stop (%) reference rows (matches Profile_Output!A46:J53)
     for sp in DEFAULT_FIXED_STOP_PCTS:
         ref_stop = round(trigger_entry * (1.0 - sp), 2)
+        cd = _calc_tier_cell(trigger_entry, ref_stop, rd, nlv)
         cc = _calc_tier_cell(trigger_entry, ref_stop, rc, nlv)
         cb = _calc_tier_cell(trigger_entry, ref_stop, rb, nlv)
         ca = _calc_tier_cell(trigger_entry, ref_stop, ra, nlv)
@@ -1264,6 +1307,7 @@ def build_stop_and_sizing_ladder(
                 f"${ref_stop:.2f}",
                 f"{sp*100:.2f}%",
                 "REF (≤Cap)" if sp <= max_stop_pct else "NO (>Cap)",
+                cd["label"],
                 cc["label"],
                 cb["label"],
                 ca["label"],
@@ -1297,16 +1341,18 @@ def build_stop_and_sizing_ladder(
         else f"Low overnight gap-down frequency ({gap_risk:.1f}% >2.0% gaps) — safe to hold full core runner overnight once stop is at BE."
     )
 
+    tier_tag = f"{max_stop_pct*100:.1f}% Cap" if not found_valid else recommended_tier.split(":")[0]
+
     mgmt_rows = [
         [
-            "Tranche 1 (Pilot Entry — 3 Risk Tiers)",
+            "Tranche 1 (Pilot Entry — 4 Risk Tiers)",
             (
-                f"{tc*100:.1f}%: {shs_c} | {tb*100:.1f}%: {shs_b} | {ta*100:.1f}%: {shs_a} shs @ ${trigger_entry:.2f} "
+                f"{td*100:.1f}%: {shs_d} | {tc*100:.1f}%: {shs_c} | {tb*100:.1f}%: {shs_b} | {ta*100:.1f}%: {shs_a} shs @ ${trigger_entry:.2f} "
                 f"| Stop ${rec_stop_px:.2f} (-{rec_stop_pct:.2f}%)"
             ),
             (
-                f"Active/Rec Tier: {auto_tier['label']} — start with {tc*100:.2f}% (${rc:.0f}) / "
-                f"{tb*100:.2f}% (${rb:.0f}) / {ta*100:.2f}% (${ra:.0f}) risk on your primary 5m trigger."
+                f"Active/Rec Tier: {auto_tier['label']} — start with {td*100:.2f}% (${rd:.0f}) / "
+                f"{tc*100:.2f}% (${rc:.0f}) / {tb*100:.2f}% (${rb:.0f}) / {ta*100:.2f}% (${ra:.0f}) risk on your primary 5m trigger."
             ),
         ],
         [
@@ -1317,7 +1363,7 @@ def build_stop_and_sizing_ladder(
             ),
             (
                 f"Never average down; add the paired Tranche 2 risk tier from Section 3B above "
-                f"({params['addon_c_pct']*100:.2f}% / {params['addon_b_pct']*100:.2f}% / {params['addon_a_pct']*100:.2f}%) "
+                f"({params['addon_d_pct']*100:.2f}% / {params['addon_c_pct']*100:.2f}% / {params['addon_b_pct']*100:.2f}% / {params['addon_a_pct']*100:.2f}%) "
                 f"only after Tranche 1 proves itself and moves to $0 open risk."
             ),
         ],
@@ -1344,8 +1390,8 @@ def build_stop_and_sizing_ladder(
     ]
 
     pilot_summary = (
-        f"{tc*100:.1f}%: {shs_c} | {tb*100:.1f}%: {shs_b} | {ta*100:.1f}%: {shs_a} shs @ ${trigger_entry:.2f} "
-        f"({recommended_tier.split(':')[0]}: -{rec_stop_pct:.2f}% | Rec: {auto_tier['short_pct']} | Add @ +1.5R BE)"
+        f"{td*100:.1f}%: {shs_d} | {tc*100:.1f}%: {shs_c} | {tb*100:.1f}%: {shs_b} | {ta*100:.1f}%: {shs_a} shs @ ${trigger_entry:.2f} "
+        f"({tier_tag}: -{rec_stop_pct:.2f}% | Rec: {auto_tier['short_pct']} | Add @ +1.5R BE)"
     )
 
     return {
@@ -1355,6 +1401,7 @@ def build_stop_and_sizing_ladder(
         "pilot_summary": pilot_summary,
         "recommended_tier": recommended_tier,
         "rec_stop_pct": rec_stop_pct,
+        "shs_d": shs_d,
         "shs_c": shs_c,
         "shs_b": shs_b,
         "shs_a": shs_a,
@@ -1429,7 +1476,7 @@ def run_profile(cli_ticker: str = None, cli_source: str = None):
         tactical_5m["game_plan"],
     ]
 
-    # 14 columns (A:N) matching upgraded Profile_History (Col O holds Full Archive Snapshot ID)
+    # 15 columns (A:O) matching upgraded Profile_History (Col P holds Full Archive Snapshot ID)
     history_row = [
         now_str,
         ticker,
@@ -1442,13 +1489,14 @@ def run_profile(cli_ticker: str = None, cli_source: str = None):
         sizing["recommended_tier"],
         f"{sizing['rec_stop_pct']:.2f}%",
         auto_tier["short_pct"],
+        sizing["shs_d"],
         sizing["shs_c"],
         sizing["shs_b"],
         sizing["shs_a"],
     ]
 
     payload = {
-        "schema_version": "option_c_66row",
+        "schema_version": "option_c_70row_4tier",
         "ticker": ticker,
         "timestamp_et": now_str,
         "auto_tier": auto_tier["label"],
@@ -1460,13 +1508,13 @@ def run_profile(cli_ticker: str = None, cli_source: str = None):
         "metric_rows": daily_dna["metric_rows"],
         "trigger_5m_rows": tactical_5m["rows"],
         "ladder_inputs": sizing["ladder_inputs"],   # A43:C45 ONLY (preserves live formulas!)
-        "mgmt_rows": sizing["mgmt_rows"],           # A61:C66 (Section 3C)
-        "history_row": history_row,                 # Profile_History A2:N2 (Col O = Snapshot ID)
+        "mgmt_rows": sizing["mgmt_rows"],           # A65:C70 (Section 3C)
+        "history_row": history_row,                 # Profile_History A2:O2 (Col P = Snapshot ID)
     }
 
-    print("\n" + "=" * 100)
+    print("\n" + "=" * 108)
     print(" | ".join(header_row[1:]))
-    print("=" * 100)
+    print("=" * 108)
     print(f"EDGES ACTIVE : {scorecard_row[0]}")
     print(f"ANGLE REGIME : {scorecard_row[1]}")
     print(f"DAILY DNA    : {scorecard_row[2]}")
@@ -1474,7 +1522,7 @@ def run_profile(cli_ticker: str = None, cli_source: str = None):
     print(f"AUTO TIER    : {auto_tier['label']} | Heat Cap: {params['heat_cap_pct']*100:.2f}%")
     print(f"PILOT SIZING : {sizing['pilot_summary']}")
     print(f"CONFLUENCE   : {daily_dna['confluence_row'][1]}")
-    print("=" * 100)
+    print("=" * 108)
     print("\n--- SECTION 1A: DAILY MA ANGLES & UNDERCUT/RECOVERY MATRIX (WITH 200-SMA) ---")
     print(
         pd.DataFrame(
@@ -1489,20 +1537,21 @@ def run_profile(cli_ticker: str = None, cli_source: str = None):
             columns=["5m Entry Pathway", "N", "Win->+2R", "Avg Net R", "Avg MFE", "Verdict & Action Rule"],
         ).to_string(index=False)
     )
+    td_lbl = f"D:{params['tier_d_pct']*100:.2f}%"
     tc_lbl = f"C:{params['tier_c_pct']*100:.2f}%"
     tb_lbl = f"B:{params['tier_b_pct']*100:.2f}%"
     ta_lbl = f"A:{params['tier_a_pct']*100:.2f}%"
-    print("\n--- SECTION 3A: MODELED STOPS + 5 FIXED STOP-% REFS (3-TIER MATRIX) ---")
+    print("\n--- SECTION 3A: MODELED STOPS + 8 FIXED STOP-% REFS (4-TIER MATRIX) ---")
     print(
         pd.DataFrame(
             sizing["console_ladder_rows"],
-            columns=["Stop Tier", "Entry", "Stop", "Dist%", "Valid?", tc_lbl, tb_lbl, ta_lbl, "Rounding/Margin"],
+            columns=["Stop Tier", "Entry", "Stop", "Dist%", "Valid?", td_lbl, tc_lbl, tb_lbl, ta_lbl, "Rounding/Margin"],
         ).to_string(index=False)
     )
 
     if PERSONALITY_WEBHOOK_URL and "http" in PERSONALITY_WEBHOOK_URL:
         res = requests.post(PERSONALITY_WEBHOOK_URL, json=payload, timeout=25)
-        print(f"\nPushed 66-row dossier to Google Sheet: {res.text}")
+        print(f"\nPushed 70-row (4-tier) dossier to Google Sheet: {res.text}")
     else:
         with open("latest_ticker_profile.json", "w") as f:
             json.dump(payload, f, indent=2)
@@ -1510,8 +1559,8 @@ def run_profile(cli_ticker: str = None, cli_source: str = None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="On-Demand Technical Pattern Profile Engine (Option C / 66-Row)")
-    parser.add_argument("--ticker", type=str, default=None, help="Override ticker symbol (e.g. FROG)")
+    parser = argparse.ArgumentParser(description="On-Demand Technical Pattern Profile Engine (Option C / 70-Row 4-Tier)")
+    parser.add_argument("--ticker", type=str, default=None, help="Override ticker symbol (e.g. CRWD)")
     parser.add_argument("--source", type=str, default=None, choices=["yfinance", "ibkr"], help="5m data source")
     args = parser.parse_args()
     run_profile(cli_ticker=args.ticker, cli_source=args.source)
