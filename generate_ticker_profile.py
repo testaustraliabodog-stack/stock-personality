@@ -554,6 +554,7 @@ def determine_auto_tier(edges: dict, angle_state: str, params: dict) -> dict:
 def analyze_daily_personality(df: pd.DataFrame, lookback_years: int, edges: dict) -> dict:
     """Profiles 6E/10E/20E/50S/200S behavior, support confluence, and 12 daily DNA metrics."""
     bars = min(len(df) - 1, lookback_years * 252)
+    sub_dates = df.iloc[-bars:].index
     sub = df.iloc[-bars:].copy().reset_index(drop=True)
 
     ma_configs = [
@@ -674,6 +675,7 @@ def analyze_daily_personality(df: pd.DataFrame, lookback_years: int, edges: dict
     recov_days = []
     post_gains_pct = []
     peak_exts_atr = []
+    pb_episodes = []
     trail_r = {"10 EMA": [], "21 EMA": [], "50 SMA": []}
     squat_count = 0
     breakout_count = 0
@@ -695,11 +697,13 @@ def analyze_daily_personality(df: pd.DataFrame, lookback_years: int, edges: dict
                     if nxt["Close_Loc"] < 0.50 or sub.iloc[i + 2]["Low"] < nxt["Low"]:
                         squat_count += 1
 
-            win_high = sub["High"].iloc[max(0, i - 15) : i + 1].max()
+            win_slice = sub["High"].iloc[max(0, i - 15) : i + 1]
+            win_high_idx = win_slice.idxmax()
+            win_high = float(win_slice.loc[win_high_idx])
             if r["Low"] < sub["Low"].iloc[i - 1] and r["Close"] < win_high * 0.985:
                 fwd = sub.iloc[i : i + 21]
                 trough_idx = fwd["Low"].idxmin()
-                trough_low = fwd.loc[trough_idx, "Low"]
+                trough_low = float(fwd.loc[trough_idx, "Low"])
                 depth_pct = ((win_high - trough_low) / win_high) * 100.0
                 depth_atr = (win_high - trough_low) / r["ATR14"]
 
@@ -708,15 +712,26 @@ def analyze_daily_personality(df: pd.DataFrame, lookback_years: int, edges: dict
                 if not rec_bars.empty:
                     first_rec_idx = rec_bars.index[0]
                     days_to_rec = int(first_rec_idx - trough_idx)
-                    peak_after = after_trough["High"].max()
+                    peak_after = float(after_trough["High"].max())
                     gain_pct = ((peak_after - trough_low) / trough_low) * 100.0
-                    peak_ext = after_trough["Ext_50_ATR"].max()
+                    peak_ext = float(after_trough["Ext_50_ATR"].max())
 
                     pb_depths_pct.append(depth_pct)
                     pb_depths_atr.append(depth_atr)
                     recov_days.append(max(1, days_to_rec))
                     post_gains_pct.append(gain_pct)
                     peak_exts_atr.append(peak_ext)
+                    pb_episodes.append(
+                        {
+                            "peak_date": sub_dates[win_high_idx].strftime("%Y-%m-%d"),
+                            "peak_px": win_high,
+                            "trough_date": sub_dates[trough_idx].strftime("%Y-%m-%d"),
+                            "trough_px": trough_low,
+                            "depth_pct": float(depth_pct),
+                            "depth_atr": float(depth_atr),
+                            "gain_pct": float(gain_pct),
+                        }
+                    )
 
                     entry_sim = float(win_high)
                     risk_sim = max(entry_sim * 0.015, 0.01)
@@ -789,17 +804,40 @@ def analyze_daily_personality(df: pd.DataFrame, lookback_years: int, edges: dict
         else f"Quiet volume (VDU={vdu_ratio:.2f}x) — Wait for a high-volume Pocket Pivot or opening thrust before entering."
     )
 
+    recent_eps = pb_episodes[-4:][::-1]  # newest first
+    if recent_eps:
+        ep_pct_str = " | Recent: " + " ; ".join(
+            [
+                f"{e['peak_date']} (${e['peak_px']:.2f}) -> {e['trough_date']} (${e['trough_px']:.2f}): -{e['depth_pct']:.1f}%"
+                for e in recent_eps
+            ]
+        )
+        ep_atr_str = " | Recent: " + " ; ".join(
+            [
+                f"{e['peak_date']} -> {e['trough_date']}: {e['depth_atr']:.2f}x ATR"
+                for e in recent_eps
+            ]
+        )
+        ep_gain_str = " | Recent: " + " ; ".join(
+            [
+                f"{e['trough_date']} (${e['trough_px']:.2f}): +{e['gain_pct']:.1f}%"
+                for e in recent_eps
+            ]
+        )
+    else:
+        ep_pct_str = ep_atr_str = ep_gain_str = ""
+
     metric_rows = [
         [
             "1. Median Pullback Depth (%)",
             f"-{med_depth_pct:.1f}%",
-            f"Half of all healthy uptrend pullbacks in this stock dip at least {med_depth_pct:.1f}% off their swing high before turning up.",
+            f"Half of all healthy uptrend pullbacks in this stock dip at least {med_depth_pct:.1f}% off their swing high before turning up.{ep_pct_str}",
             f"Do not buy tiny 1-2% dips; let a normal ~{med_depth_pct:.0f}% pullback complete before entering.",
         ],
         [
             "2. Median Pullback Depth (ATR)",
             f"{med_depth_atr:.2f}x ATR",
-            f"Translates normal pullback breathing room into {med_depth_atr:.2f} full days of ATR(14) volatility.",
+            f"Translates normal pullback breathing room into {med_depth_atr:.2f} full days of ATR(14) volatility.{ep_atr_str}",
             f"Look for selling exhaustion once price pulls back roughly {med_depth_atr:.1f}x ATR from its recent peak.",
         ],
         [
@@ -823,7 +861,7 @@ def analyze_daily_personality(df: pd.DataFrame, lookback_years: int, edges: dict
         [
             "6. Median Post-Recovery Swing Gain (%)",
             f"+{med_swing_gain:.1f}%",
-            f"Once support reclaims, a typical winning wave advances +{med_swing_gain:.1f}% from the pullback trough.",
+            f"Once support reclaims, a typical winning wave advances +{med_swing_gain:.1f}% from the pullback trough.{ep_gain_str}",
             f"With a <2.0% stop, target +5R to +{max(4, int(med_swing_gain / 2))}R swings rather than scalping for 1R.",
         ],
         [
